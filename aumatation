@@ -1,0 +1,323 @@
+"""
+APHC Cause List Daily Downloader & Parser
+==========================================
+Runs every day at 4 AM via Windows Task Scheduler.
+Downloads today's cause list PDF from aphc.gov.in,
+parses it, and saves PDF + Excel to your Downloads folder.
+"""
+
+import os
+import re
+import time
+import logging
+import requests
+import pdfplumber
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from datetime import datetime
+from pathlib import Path
+
+# ── Configuration ─────────────────────────────────────────────────────────────
+
+DOWNLOADS = Path(os.path.expanduser("~")) / "Downloads" / "APHC_CauseLists"
+LOG_FILE  = DOWNLOADS / "causelist_log.txt"
+
+APHC_URL  = "https://aphc.gov.in/Hcdbs/searchdates.action"
+HEADERS   = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer":    "https://aphc.gov.in/Hcdbs/searchdates.action",
+    "Content-Type": "application/x-www-form-urlencoded",
+}
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+
+DOWNLOADS.mkdir(parents=True, exist_ok=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)s  %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+log = logging.getLogger(__name__)
+
+# ── Column boundaries (measured from AP HC PDF layout) ────────────────────────
+
+def wcol(x0):
+    if x0 < 64:   return "sno"
+    if x0 < 169:  return "case"
+    if x0 < 273:  return "party"
+    if x0 < 390:  return "pet"
+    if x0 < 501:  return "res"
+    return "dist"
+
+# ── Regex patterns ────────────────────────────────────────────────────────────
+
+COURT_RE = re.compile(r"^COURT\s+NO\.\s*(\d+)$")
+JUDGE_RE = re.compile(r"HONOURABLE")
+DATE_RE  = re.compile(r"To\s+be\s+Heard\s+on\s+(.+?)(?:\(AT|\(|$)", re.I)
+TIME_RE  = re.compile(r"AT\s+(\d+:\d+\s*[AP]M)", re.I)
+SNO_RE   = re.compile(r"^\d{1,4}$")
+CASE_RE  = re.compile(r"[\w()/]+/\d+/\d{4}")
+SECT_RE  = re.compile(
+    r"^(FOR\s+DISMISSAL|FOR\s+ADMISSION|ADMISSION|INTERLOCUTORY|AFTER\s+NOTICE|"
+    r"TAKEN\s+UP|MAIN\s+MATTERS|PENDING|CONTEMPT|CRIMINAL|FOR\s+HEARING|"
+    r"FOR\s+ORDERS|PART\s+HEARD|STAYED|MISCELLANEOUS|MOTION\s+HEARING|"
+    r"FRESH\s+MOTION)", re.I
+)
+
+# ── Step 1: Download PDF ──────────────────────────────────────────────────────
+
+def download_pdf(date_str: str, save_path: Path) -> bool:
+    """
+    POST to APHC with today's date and save the returned PDF.
+    date_str format: DD-MM-YYYY
+    """
+    log.info(f"Fetching cause list for {date_str} ...")
+    try:
+        resp = requests.post(
+            APHC_URL,
+            data={"causeListDate": date_str},
+            headers=HEADERS,
+            timeout=60,
+        )
+        resp.raise_for_status()
+
+        content_type = resp.headers.get("Content-Type", "")
+        if "pdf" not in content_type.lower() and len(resp.content) < 10_000:
+            log.error(f"Response does not look like a PDF. Content-Type: {content_type}")
+            log.error(f"Response preview: {resp.text[:500]}")
+            return False
+
+        save_path.write_bytes(resp.content)
+        log.info(f"PDF saved → {save_path}  ({len(resp.content):,} bytes)")
+        return True
+
+    except requests.RequestException as e:
+        log.error(f"Download failed: {e}")
+        return False
+
+# ── Step 2: Parse PDF ─────────────────────────────────────────────────────────
+
+def parse_pdf(pdf_path: Path) -> list[dict]:
+    records = []
+    court = ""; judges = []; date = ""; time_ = ""; section = ""
+    cur = {}
+
+    def flush():
+        if cur.get("sno") and cur.get("case"):
+            m = CASE_RE.search(cur.get("case", ""))
+            main_case = m.group(0) if m else ""
+            ia_info   = " ".join((cur["case"][m.end():] if m else cur["case"]).split())
+            records.append({
+                "Court":          court,
+                "Judge(s)":       "; ".join(judges),
+                "Date":           date,
+                "Time":           time_,
+                "Section":        section,
+                "SNO":            cur["sno"].strip(),
+                "Case No":        main_case,
+                "IA / Petition":  ia_info,
+                "Parties":        " ".join(cur.get("party", "").split()),
+                "Petitioner Adv": " ".join(cur.get("pet",   "").split()),
+                "Respondent Adv": " ".join(cur.get("res",   "").split()),
+                "District":       " ".join(cur.get("dist",  "").split()),
+            })
+        cur.clear()
+
+    log.info("Parsing PDF ...")
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            words = page.extract_words(x_tolerance=3, y_tolerance=3)
+            if not words:
+                continue
+            rows = {}
+            for w in words:
+                rows.setdefault(round(w["top"]), []).append(w)
+
+            for y in sorted(rows):
+                rw = sorted(rows[y], key=lambda w: w["x0"])
+                rt = " ".join(w["text"] for w in rw)
+
+                if re.search(r"Page \d+ of", rt):
+                    continue
+                cm = COURT_RE.match(rt.strip())
+                if cm:
+                    flush(); court = "Court No. " + cm.group(1)
+                    judges = []; section = ""
+                    continue
+                if JUDGE_RE.search(rt) and court:
+                    j = " ".join(rt.split())
+                    if j not in judges:
+                        judges.append(j)
+                    continue
+                if "To be Heard" in rt:
+                    dm = DATE_RE.search(rt)
+                    date  = " ".join(dm.group(1).split()).strip("( ") if dm else ""
+                    tm    = TIME_RE.search(rt)
+                    time_ = tm.group(1).strip() if tm else ""
+                    continue
+                if rt.strip().startswith("(") and rt.strip().endswith(")"):
+                    continue
+                if "SNO" in rt and "CASE" in rt:
+                    continue
+                if SECT_RE.match(rt.strip()) and rw[0]["x0"] < 120:
+                    flush(); section = rt.strip()
+                    continue
+                if (len(rw) >= 2 and SNO_RE.match(rw[0]["text"])
+                        and rw[0]["x0"] < 64 and CASE_RE.search(rw[1]["text"])):
+                    flush(); cur["sno"] = rw[0]["text"]
+                    by_col = {}
+                    for w in rw[1:]:
+                        by_col.setdefault(wcol(w["x0"]), []).append(w["text"])
+                    for k, v in by_col.items():
+                        cur[k] = " ".join(v)
+                    continue
+                if cur:
+                    by_col = {}
+                    for w in rw:
+                        by_col.setdefault(wcol(w["x0"]), []).append(w["text"])
+                    if "sno" in by_col:
+                        cur["case"] = cur.get("case", "") + " " + " ".join(by_col["sno"])
+                    for k in ("case", "party", "pet", "res", "dist"):
+                        if k in by_col:
+                            cur[k] = cur.get(k, "") + " " + " ".join(by_col[k])
+    flush()
+    log.info(f"Parsed {len(records)} cases across {len(set(r['Court'] for r in records))} courts.")
+    return records
+
+# ── Step 3: Save Excel ────────────────────────────────────────────────────────
+
+def save_excel(records: list[dict], xlsx_path: Path):
+    from collections import defaultdict
+
+    HDR_FILL  = PatternFill("solid", fgColor="1F4E79")
+    COURT_FILL= PatternFill("solid", fgColor="2E75B6")
+    SECT_FILL = PatternFill("solid", fgColor="D6E4F0")
+    ALT_FILL  = PatternFill("solid", fgColor="EBF3FB")
+    WHT_FILL  = PatternFill("solid", fgColor="FFFFFF")
+    HDR_FONT  = Font(name="Calibri", bold=True, color="FFFFFF", size=10)
+    CT_FONT   = Font(name="Calibri", bold=True, color="FFFFFF", size=10)
+    SECT_FONT = Font(name="Calibri", bold=True, color="1F4E79", size=9)
+    DATA_FONT = Font(name="Calibri", size=9)
+    THIN      = Side(style="thin", color="BFBFBF")
+    BDR       = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+    WRAP      = Alignment(wrap_text=True, vertical="top")
+
+    COLS = ["SNO","Case No","IA / Petition","Parties","Petitioner Adv",
+            "Respondent Adv","District","Section","Court","Judge(s)","Date","Time"]
+    WIDTHS = [6, 18, 22, 28, 25, 25, 14, 22, 12, 40, 22, 10]
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    court_map = defaultdict(list)
+    for r in records:
+        court_map[r["Court"]].append(r)
+
+    # All Cases sheet
+    ws = wb.create_sheet("All Cases", 0)
+    for ci, (h, w) in enumerate(zip(COLS, WIDTHS), 1):
+        ws.column_dimensions[get_column_letter(ci)].width = w
+        c = ws.cell(1, ci, h)
+        c.font = HDR_FONT; c.fill = HDR_FILL
+        c.alignment = WRAP; c.border = BDR
+    ws.freeze_panes = "A2"
+    for ri, rec in enumerate(records, 2):
+        fill = ALT_FILL if ri % 2 == 0 else WHT_FILL
+        for ci, key in enumerate(COLS, 1):
+            c = ws.cell(ri, ci, rec.get(key, ""))
+            c.font = DATA_FONT; c.fill = fill
+            c.alignment = WRAP; c.border = BDR
+
+    # Per-court sheets
+    for court_name in sorted(court_map, key=lambda x: int(x.split()[-1])):
+        recs = court_map[court_name]
+        sname = court_name.replace(" ", "_")[:31]
+        ws2 = wb.create_sheet(sname)
+        ws2.merge_cells(start_row=1, start_column=1,
+                        end_row=1,   end_column=len(COLS))
+        c = ws2.cell(1, 1, f"{court_name} | {recs[0]['Judge(s)']} | {recs[0]['Date']} {recs[0]['Time']}")
+        c.font = CT_FONT; c.fill = COURT_FILL
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws2.row_dimensions[1].height = 28
+        for ci, (h, w) in enumerate(zip(COLS, WIDTHS), 1):
+            ws2.column_dimensions[get_column_letter(ci)].width = w
+            c = ws2.cell(2, ci, h)
+            c.font = HDR_FONT; c.fill = HDR_FILL
+            c.alignment = WRAP; c.border = BDR
+        ws2.freeze_panes = "A3"
+        ri = 3; prev_sect = ""
+        for rec in recs:
+            if rec["Section"] != prev_sect:
+                ws2.merge_cells(start_row=ri, start_column=1,
+                                end_row=ri,   end_column=len(COLS))
+                c = ws2.cell(ri, 1, rec["Section"])
+                c.font = SECT_FONT; c.fill = SECT_FILL
+                c.alignment = Alignment(horizontal="left", vertical="center")
+                ws2.row_dimensions[ri].height = 16
+                prev_sect = rec["Section"]; ri += 1
+            fill = ALT_FILL if ri % 2 == 0 else WHT_FILL
+            for ci, key in enumerate(COLS, 1):
+                c = ws2.cell(ri, ci, rec.get(key, ""))
+                c.font = DATA_FONT; c.fill = fill
+                c.alignment = WRAP; c.border = BDR
+            ri += 1
+
+    # Summary sheet
+    ws3 = wb.create_sheet("Summary")
+    for ci, h in enumerate(["Court", "Judge(s)", "Total Cases"], 1):
+        c = ws3.cell(1, ci, h)
+        c.font = HDR_FONT; c.fill = HDR_FILL
+        c.alignment = WRAP; c.border = BDR
+    ws3.column_dimensions["A"].width = 14
+    ws3.column_dimensions["B"].width = 50
+    ws3.column_dimensions["C"].width = 12
+    for ri, court_name in enumerate(sorted(court_map, key=lambda x: int(x.split()[-1])), 2):
+        recs = court_map[court_name]
+        ws3.cell(ri, 1, court_name).font = DATA_FONT
+        ws3.cell(ri, 2, recs[0]["Judge(s)"]).font = DATA_FONT
+        ws3.cell(ri, 3, len(recs)).font = DATA_FONT
+        for ci in range(1, 4):
+            ws3.cell(ri, ci).border = BDR
+            ws3.cell(ri, ci).alignment = WRAP
+
+    wb.save(xlsx_path)
+    log.info(f"Excel saved  → {xlsx_path}")
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    today     = datetime.now()
+    date_str  = today.strftime("%d-%m-%Y")       # e.g. 07-05-2026
+    label     = today.strftime("%d%b%Y").upper()  # e.g. 07MAY2026
+
+    pdf_path  = DOWNLOADS / f"AP_HC_CauseList_{label}.pdf"
+    xlsx_path = DOWNLOADS / f"AP_HC_CauseList_{label}.xlsx"
+
+    log.info("=" * 60)
+    log.info(f"APHC Cause List Job started — {today.strftime('%d %b %Y %I:%M %p')}")
+    log.info("=" * 60)
+
+    # Skip if already downloaded today
+    if pdf_path.exists():
+        log.info(f"PDF already exists for today: {pdf_path}")
+    else:
+        ok = download_pdf(date_str, pdf_path)
+        if not ok:
+            log.error("Download failed. Exiting.")
+            return
+
+    records = parse_pdf(pdf_path)
+    if not records:
+        log.error("No cases parsed — PDF may be empty or format changed.")
+        return
+
+    save_excel(records, xlsx_path)
+    log.info("Job completed successfully.")
+    log.info(f"Files saved in: {DOWNLOADS}")
+
+if __name__ == "__main__":
+    main()
